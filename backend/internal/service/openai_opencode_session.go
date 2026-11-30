@@ -3,9 +3,11 @@ package service
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"net/http"
 	"net/url"
-	"strconv"
+	"os"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -19,6 +21,17 @@ const (
 	openCodeSessionHeader         = "X-OpenCode-Session"
 	openCodeInboundBodyContextKey = "opencode_inbound_body"
 
+	// openCodeUserAgentVersionEnv 是 OpenCode 客户端 User-Agent 版本号的环境变量名。
+	openCodeUserAgentVersionEnv = "OPENCODE_USER_AGENT_VERSION"
+
+	// defaultOpenCodeUserAgentVersion 是内置的默认客户端版本号，跟随
+	// opencode-ai npm 包（sst/opencode）的最新发布。
+	defaultOpenCodeUserAgentVersion = "1.19.6"
+)
+
+var (
+	openCodeUserAgentVersionPattern = regexp.MustCompile(`^\d+\.\d+\.\d+$`)
+
 	// openCodeUpstreamUserAgent 是发往官方 OpenCode 上游的规范 User-Agent。
 	// opencode.ai 前置 Cloudflare 按客户端 UA 签名做 bot 拦截：Python-urllib 等
 	// 编程库 UA 会被 CF error code 1010 拒绝并返回 403。网关透传白名单放行
@@ -28,27 +41,55 @@ const (
 	// 取值必须满足 Zen free tier 的版本闸门：低于 opencode/1.18.0 的 UA 会被
 	// Zen 以 426 UpgradeRequired 拒绝（"OpenCode 1.18.0 or newer is required to
 	// use the free tier"），该文案来自真实 Zen 响应。格式沿用真实 opencode 客户端
-	// 的完整 UA（opencode/<ver> ai-sdk/provider-utils/<ver> runtime/bun/<ver>）。
-	openCodeUpstreamUserAgent = "opencode/1.18.35 ai-sdk/provider-utils/4.0.23 runtime/bun/1.3.14"
+	// 的完整 UA（opencode/<version> ai-sdk/provider-utils/<ver> runtime/bun/<ver>），
+	// 版本号可通过 OPENCODE_USER_AGENT_VERSION 覆盖。
+	openCodeUpstreamUserAgent = formatOpenCodeUpstreamUserAgent(defaultOpenCodeUserAgentVersion)
 
 	// openCodeUpstreamUserAgentPrefix 标识真实 opencode 客户端 UA。命中该前缀的
 	// 客户端自带版本号信息，可判定是否已满足 Zen 的1.18.0 版本下限。
 	openCodeUpstreamUserAgentPrefix = "opencode/"
-
 )
 
 // openCodeFreeTierMinClientVersion 是 Zen free tier 要求的最低 opencode 客户端
 // 版本（semver 三元组）。低于该版本返回 426 而非 403。
 var openCodeFreeTierMinClientVersion = [3]int{1, 18, 0}
 
-// rememberOpenCodeInboundBody keeps the client request body so protocol
-// conversion (Responses↔Anthropic↔Chat Completions) can still recover
-// prompt_cache_key / metadata.user_id after those fields are dropped.
+func init() {
+	openCodeUpstreamUserAgent = formatOpenCodeUpstreamUserAgent(resolveOpenCodeUserAgentVersion(os.Getenv(openCodeUserAgentVersionEnv)))
+}
+
+func formatOpenCodeUpstreamUserAgent(version string) string {
+	return "opencode/" + version
+}
+
+// resolveOpenCodeUserAgentVersion 返回当前生效的客户端版本号：合法的
+// OPENCODE_USER_AGENT_VERSION 优先，否则回退内置默认版本。
+func resolveOpenCodeUserAgentVersion(envValue string) string {
+	if version := NormalizeOpenCodeUserAgentVersion(envValue); version != "" {
+		return version
+	}
+	return defaultOpenCodeUserAgentVersion
+}
+
+// NormalizeOpenCodeUserAgentVersion 校验并归一化 OpenCode User-Agent 版本号。
+// 只接受三段数字 semver（与真实 opencode 客户端版本格式一致），非法值返回空串，
+// 调用方据此回退内置默认版本。
+func NormalizeOpenCodeUserAgentVersion(version string) string {
+	version = strings.TrimSpace(version)
+	if version == "" || !openCodeUserAgentVersionPattern.MatchString(version) {
+		return ""
+	}
+	return version
+}
+
+// 协议转换前保存会话提示，使转换后的请求仍能使用原始会话身份。
+// 提示只包含已校验的会话标识，请求中的文本和图片随原请求释放。
 func rememberOpenCodeInboundBody(c *gin.Context, body []byte) {
 	if c == nil || len(body) == 0 {
 		return
 	}
-	c.Set(openCodeInboundBodyContextKey, body)
+	sessionID := sanitizeSessionID(openCodeSessionIDFromPayload(body))
+	c.Set(openCodeInboundBodyContextKey, openCodeSessionHintBody(sessionID))
 }
 
 func openCodeInboundBodies(c *gin.Context) [][]byte {
@@ -390,7 +431,14 @@ func openCodeSessionHintBody(promptCacheKey string) []byte {
 	if key == "" {
 		return nil
 	}
-	return []byte(`{"prompt_cache_key":` + strconv.Quote(key) + `}`)
+	// strconv.Quote emits Go escapes such as \U000f0001 that are not JSON, so a
+	// reader would truncate the id at that rune; json.Marshal escapes every
+	// string into valid JSON.
+	encoded, err := json.Marshal(key)
+	if err != nil {
+		return nil
+	}
+	return []byte(`{"prompt_cache_key":` + string(encoded) + `}`)
 }
 
 func existingOpenCodeSessionHeader(headers http.Header) string {
