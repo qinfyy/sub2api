@@ -130,6 +130,7 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsOpenAI(
 	}
 
 	buildReq, requestIDHeader := s.buildGeminiChatCompletionsUpstreamRequestFunc(
+		c,
 		account,
 		mappedModel,
 		geminiReq,
@@ -339,7 +340,17 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsOpenAI(
 	}, nil
 }
 
+func applyGeminiAPIKeyUserAgent(upstreamReq *http.Request, c *gin.Context) {
+	if upstreamReq == nil || c == nil || c.Request == nil {
+		return
+	}
+	if userAgent := strings.TrimSpace(c.GetHeader("User-Agent")); userAgent != "" {
+		upstreamReq.Header.Set("User-Agent", userAgent)
+	}
+}
+
 func (s *GeminiMessagesCompatService) buildGeminiChatCompletionsUpstreamRequestFunc(
+	c *gin.Context,
 	account *Account,
 	mappedModel string,
 	geminiReq []byte,
@@ -376,6 +387,7 @@ func (s *GeminiMessagesCompatService) buildGeminiChatCompletionsUpstreamRequestF
 			}
 			upstreamReq.Header.Set("Content-Type", "application/json")
 			upstreamReq.Header.Set("x-goog-api-key", apiKey)
+			applyGeminiAPIKeyUserAgent(upstreamReq, c)
 			return upstreamReq, "x-request-id", nil
 		}, "x-request-id"
 

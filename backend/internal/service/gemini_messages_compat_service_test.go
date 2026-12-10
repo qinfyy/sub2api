@@ -1572,3 +1572,82 @@ func parseAnthropicContentBlockEvents(t *testing.T, raw string) []anthropicConte
 	}
 	return events
 }
+
+func TestGeminiAPIKeyForwardsClientUserAgent(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	const clientUA = "Codex Desktop/0.174.0-alpha.17 (Windows 10.0.19045; x86_64)"
+	account := &Account{
+		ID:       174,
+		Platform: PlatformGemini,
+		Type:     AccountTypeAPIKey,
+		Credentials: map[string]any{
+			"api_key":  "gemini-api-key",
+			"base_url": "https://generativelanguage.googleapis.com",
+		},
+		Concurrency: 1,
+	}
+
+	t.Run("ForwardNative", func(t *testing.T) {
+		httpStub := &geminiCompatHTTPUpstreamStub{
+			response: &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":1}}`)),
+			},
+		}
+		svc := &GeminiMessagesCompatService{httpUpstream: httpStub, cfg: &config.Config{}}
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		body := []byte(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1beta/models/gemini-4-neon:generateContent", bytes.NewReader(body))
+		c.Request.Header.Set("User-Agent", clientUA)
+
+		_, err := svc.ForwardNative(context.Background(), c, account, "gemini-4-neon", "generateContent", false, body)
+		require.NoError(t, err)
+		require.NotNil(t, httpStub.lastReq)
+		require.Equal(t, clientUA, httpStub.lastReq.Header.Get("User-Agent"))
+	})
+
+	t.Run("ForwardAsResponses", func(t *testing.T) {
+		httpStub := &geminiCompatHTTPUpstreamStub{
+			response: &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":1}}`)),
+			},
+		}
+		svc := &GeminiMessagesCompatService{httpUpstream: httpStub, cfg: &config.Config{}}
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		body := []byte(`{"model":"gemini-4-neon","stream":false,"input":"hi"}`)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(body))
+		c.Request.Header.Set("User-Agent", clientUA)
+
+		_, err := svc.ForwardAsResponses(context.Background(), c, account, body)
+		require.NoError(t, err)
+		require.NotNil(t, httpStub.lastReq)
+		require.Equal(t, clientUA, httpStub.lastReq.Header.Get("User-Agent"))
+	})
+
+	t.Run("Forward", func(t *testing.T) {
+		httpStub := &geminiCompatHTTPUpstreamStub{
+			response: &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":1}}`)),
+			},
+		}
+		svc := &GeminiMessagesCompatService{httpUpstream: httpStub, cfg: &config.Config{}}
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		body := []byte(`{"model":"gemini-4-neon","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(body))
+		c.Request.Header.Set("User-Agent", clientUA)
+
+		_, err := svc.Forward(context.Background(), c, account, body)
+		require.NoError(t, err)
+		require.NotNil(t, httpStub.lastReq)
+		require.Equal(t, clientUA, httpStub.lastReq.Header.Get("User-Agent"))
+	})
+}
